@@ -448,6 +448,91 @@ Use these questions before putting any tool into production:
 | DNS tunneling | Abuse of DNS queries and responses as a covert data channel |
 | Deception token | A fake credential, URL, hostname, file, or object that alerts when touched |
 
+
+## Monitoring tools compared: what they see and what they miss
+
+No monitoring product sees "the network" as a single objective object. It sees a vantage point, a data model, and a retention budget. This table is the shortest useful mental model.
+
+| Tool or telemetry layer | What it sees well | What it misses | Best first question it answers |
+|---|---|---|---|
+| Wiretap | Local process identity, outbound destinations, timing, volume, user-presence context, and host-level enforcement decisions | Devices not running it, switched-network traffic, most encrypted payload content, and complete LAN topology | Which application on this machine sent data, when, and under what user context? |
+| Wireshark or tcpdump | Packets that cross the capture interface, protocol fields, retransmissions, malformed traffic, and precise timing | Traffic outside the capture path, host process attribution, most plaintext inside TLS, and long-term behavioral context | Exactly what bits or protocol behavior appeared in this capture window? |
+| Zeek | Structured protocol metadata for long periods: DNS, TLS certificates, HTTP, SSH, files, unusual events, and connection summaries | Payload semantics inside encryption, process identity, and traffic that bypasses the sensor | What does normal protocol behavior look like, and where does this event deviate? |
+| Suricata or Snort | Known signatures, protocol anomalies, flow events, file metadata, and optionally inline blocking opportunities | Attacks without useful signatures or metadata, encrypted internals, and traffic lost before inspection | Is there a known-bad or policy-breaking pattern in inspected traffic? |
+| ntopng | Application-classified traffic, top talkers, interfaces, risks, and operational traffic distribution | Payload truth, endpoint process proof, and some low-level packet behavior | Who is using the network, how much, and toward which services? |
+| NetFlow or IPFIX in nfdump | Compact long-term conversation summaries, volume, endpoints, ports, and rough timing | Payloads, exact packet timing, process identity, and rich application semantics | Which rare or repeated communication relationship occurred weeks ago? |
+| Arkime | Indexed sessions plus retrievable full packets when capture succeeds | Anything outside sensor placement or retention, plaintext inside encryption, and host intent | Can we retrieve the actual packets for a session that happened days ago? |
+| DNS resolver logs | Names requested by clients that use the resolver, response data, and filtering decisions | Direct-IP connections, application-controlled encrypted DNS, and whether a connection succeeded | Which client asked for this name and how often? |
+| Honeypot telemetry | High-signal interaction with a decoy, credentials tried, commands, exploit probes, and attacker tooling | Legitimate production context and attacks that never encounter the decoy | Is anyone scanning, touching, or exploiting something no user should touch? |
+
+The practical lesson is to pair at least one **process-aware** source with at least one **wire-aware** source. Process-aware data tells you who initiated traffic. Wire-aware data tells you what the network really carried. Neither is sufficient alone in a serious investigation.
+
+## Verifying what tools actually do on your network
+
+Security tools make claims: "no telemetry", "blocks trackers", "inspect encrypted traffic", "zero trust", "AI correlation", or "local only". Treat those claims as hypotheses. The unique angle of this repository is verification: observe the real behavior of the tool itself before trusting the behavior it reports in other software.
+
+[Wiretap](https://github.com/aixisstudio/Wiretap), maintained by the author of this list, was built for this problem. It observes real outbound network behavior at the endpoint, attributes connections to processes, enriches them locally, and lets a user or administrator test whether software behaves the way its documentation claims. It is not magic and it does not decrypt arbitrary TLS; its value is that it ties destinations, timing, volume, and process identity together in a way packet-only tools usually cannot.
+
+### Recipe 1: verify whether an application sends telemetry
+
+1. Install the application in a disposable VM or test user profile.
+2. Start Wiretap and a packet capture at the same time, recording exact start timestamps.
+3. Create a no-input baseline for at least 15 minutes before launching the application.
+4. Launch the application, do not sign in, and record every new process-to-destination relationship.
+5. Compare endpoints seen by Wiretap with DNS resolver logs and the packet capture.
+6. Distinguish operating-system connections, crash reporting, update checks, document synchronization, and application telemetry.
+7. Change one privacy setting at a time and repeat the measurement; do not infer causality from a single run.
+8. Export or preserve evidence before deciding whether the behavior is acceptable, expected, or deceptive.
+
+### Recipe 2: verify that an outbound firewall really blocks
+
+1. Select a harmless controlled destination such as a host you own or a documentation IP range used only inside a lab.
+2. Establish a successful connection before enforcement and preserve the flow evidence.
+3. Add a narrow rule for one process or destination rather than a broad emergency rule.
+4. Retry the connection and confirm the failure mode: reset, timeout, silent drop, or application-level error.
+5. Confirm in packet capture that SYNs leave, do not leave, or are answered differently than expected.
+6. Test a second executable with the same destination to ensure the rule scope is exactly what you intended.
+7. Disable the rule and verify restoration; a control without tested rollback is operational risk.
+8. Document whether enforcement occurred in the endpoint firewall, DNS layer, proxy, browser extension, or edge device.
+
+### Recipe 3: verify IDS sensor placement
+
+1. Generate benign DNS, HTTP, TLS, SSH, and file-transfer traffic from a controlled host.
+2. Replay or generate one harmless test signature in an isolated lab.
+3. Confirm that Zeek, Suricata, Snort, or Arkime sees both sides of the conversation rather than only outbound or inbound packets.
+4. Introduce VLAN tags, NAT, IPv6, or asymmetric routing representative of production and retest.
+5. Measure packet loss at the sensor during peak load; alerts are meaningless if the sensor drops the evidence.
+6. Record the exact capture path, interface, span or tap configuration, and time source in the detection runbook.
+
+### Recipe 4: verify DNS filtering claims
+
+1. Force a client to use the intended resolver and verify with `dig` or an equivalent direct resolver query.
+2. Query a blocked test domain and record whether the result is NXDOMAIN, a sinkhole address, or a block page.
+3. Query the same name over a different resolver or encrypted DNS path only inside an authorized test environment.
+4. Attempt a direct connection to a controlled IP address to confirm that DNS filtering is not IP egress filtering.
+5. Review per-client logs to ensure the right device, not a router or NAT host, is being attributed.
+6. Watch retries after blocking; repeated blocked lookups can reveal persistence even when the application never connects.
+
+### Verification evidence matrix
+
+| Claim to verify | Strong evidence | Weak evidence | Common mistake |
+|---|---|---|---|
+| Application sends no telemetry | No unexplained flows across repeated controlled runs in Wiretap, resolver logs, and packet capture | Vendor privacy policy or a settings screenshot | Testing only during first launch or ignoring operating-system traffic |
+| Firewall rule blocks one process | Process-scoped deny evidence plus packet-level confirmation and successful negative control | The application displays a generic network error | Assuming one process represents every helper process or updater |
+| IDS sees the required path | Controlled bidirectional test traffic appears complete in sensor logs | Sensor service is running and interface is up | Ignoring VLAN tags, encryption, asymmetric routing, or span-port loss |
+| DNS filter is enforced network-wide | Direct resolver tests from representative clients plus blocked direct-IP control test | Router configuration screen shows filtering enabled | Missing guest VPNs, browser DoH, IPv6 resolvers, or hard-coded DNS |
+| Monitor has complete asset coverage | Inventory reconciliation and controlled tests from each network segment | Dashboard displays many devices | Mistaking visible devices for all devices |
+| Packet capture is reliable | capinfos metadata, expected test traffic, synchronized timestamps, low drop count | File contains large numbers of packets | Assuming capture volume proves capture completeness |
+
+### A healthy skepticism checklist
+
+- Verify the tool's own outbound connections before using it to judge others.
+- Check whether enrichment calls leave the device for DNS, IP reputation, geolocation, updates, or cloud synchronization.
+- Record versions and configuration hashes because behavior can change after an update.
+- Prefer controls that use operating-system enforcement or documented kernel interfaces over opaque user-space tricks.
+- Treat cloud dashboards as evidence copies, not original evidence, unless the architecture and retention are understood.
+- Write down blind spots next to every deployment diagram; a diagram without blind spots is usually marketing.
+
 ## Contributing
 
 Corrections are welcome, especially for maintenance status, platform support, licensing, inactive projects, and descriptions that overclaim. A useful contribution names the tool, links to primary documentation, and states one concrete operational strength plus one relevant limitation.
